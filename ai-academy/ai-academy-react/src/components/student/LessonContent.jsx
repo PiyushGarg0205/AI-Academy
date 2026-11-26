@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import MCQForm from './MCQForm';
+import { API_BASE_URL } from '../../services/api';
 
 function LessonContent({ lesson, courseId, onNextLesson, isLastLesson }) {
   const [activeStep, setActiveStep] = useState(0);
@@ -87,7 +88,7 @@ function LessonContent({ lesson, courseId, onNextLesson, isLastLesson }) {
         return;
     }
 
-    const token = localStorage.getItem('access_token');
+    const token = localStorage.getItem('access_token') || localStorage.getItem('accessToken');
     if (!token) {
       alert("You are not logged in. Please log in again.");
       return;
@@ -97,7 +98,7 @@ function LessonContent({ lesson, courseId, onNextLesson, isLastLesson }) {
 
     try {
       // 2. Send TEXT (JSON) instead of Audio (FormData)
-      const response = await fetch(`http://127.0.0.1:8000/api/lessons/${lesson.id}/explain/`, {
+      const response = await fetch(`${API_BASE_URL}/lessons/${lesson.id}/explain/`, {
         method: 'POST',
         headers: {
           'Authorization': `Bearer ${token}`,

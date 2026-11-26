@@ -1,5 +1,6 @@
 // src/components/student/StudentQuizView.jsx
 import React, { useState } from 'react';
+import { API_BASE_URL } from '../../services/api';
 
 function StudentQuizView({ quiz, moduleId, onComplete }) {
   const [answers, setAnswers] = useState({}); // { questionId: "selectedOption" }
@@ -24,9 +25,9 @@ function StudentQuizView({ quiz, moduleId, onComplete }) {
     setIsLoading(true);
 
     try {
-      const token = localStorage.getItem('access_token');
+      const token = localStorage.getItem('access_token') || localStorage.getItem('accessToken');
       // Call the backend API to grade and unlock next module
-      const response = await fetch(`http://127.0.0.1:8000/api/modules/${moduleId}/submit-quiz/`, {
+      const response = await fetch(`${API_BASE_URL}/modules/${moduleId}/submit-quiz/`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

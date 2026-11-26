@@ -1,0 +1,43 @@
+services:
+  # -------------------------------------------------------------
+  # Django Backend Web Service (Render Free Tier)
+  # -------------------------------------------------------------
+  - type: web
+    name: ai-academy-backend
+    runtime: python
+    plan: free
+    buildCommand: "./build.sh"
+    startCommand: "gunicorn --config gunicorn.conf.py backend.wsgi:application"
+    healthCheckPath: "/admin/"
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.0"
+      - key: SECRET_KEY
+        generateValue: true
+      - key: RENDER
+        value: "true"
+      - key: ALLOWED_HOSTS
+        value: ".onrender.com"
+      - key: CORS_ALLOWED_ORIGINS
+        value: "http://localhost:5173"
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: YOUTUBE_API_KEY
+        sync: false
+
+  # -------------------------------------------------------------
+  # React Frontend Static Site (Render Free Tier)
+  # -------------------------------------------------------------
+  - type: static
+    name: ai-academy-frontend
+    plan: free
+    rootDir: ai-academy/ai-academy-react
+    buildCommand: "npm install && npm run build"
+    publishPath: "dist"
+    routes:
+      - type: rewrite
+        source: "/*"
+        destination: "/index.html"
+    envVars:
+      - key: VITE_API_URL
+        sync: false
