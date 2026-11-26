@@ -91,11 +91,12 @@ WSGI_APPLICATION = 'backend.wsgi.application'
 # ==============================================================================
 
 # Uses PostgreSQL on Render (via DATABASE_URL), falls back to SQLite locally
+is_postgres = bool(os.environ.get('DATABASE_URL', '').startswith(('postgres://', 'postgresql://')))
 DATABASES = {
     'default': dj_database_url.config(
-        # Local fallback
         default='sqlite:///' + str(BASE_DIR / 'db.sqlite3'),
-        conn_max_age=600
+        conn_max_age=600,
+        ssl_require=is_postgres
     )
 }
 
