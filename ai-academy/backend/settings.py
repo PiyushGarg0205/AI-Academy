@@ -90,14 +90,33 @@ WSGI_APPLICATION = 'backend.wsgi.application'
 #  DATABASE CONFIGURATION
 # ==============================================================================
 
-# Uses PostgreSQL on Render (via DATABASE_URL), falls back to SQLite locally
-is_postgres = bool(os.environ.get('DATABASE_URL', '').startswith(('postgres://', 'postgresql://')))
+# Uses PostgreSQL on Render (via DATABASE_URL) if reachable, falls back to SQLite locally or when host is dead
+import socket
+import logging
+from urllib.parse import urlparse
+
+database_url = os.environ.get('DATABASE_URL')
+db_config = None
+
+if database_url and database_url.startswith(('postgres://', 'postgresql://')):
+    try:
+        parsed_db = urlparse(database_url)
+        if parsed_db.hostname:
+            socket.gethostbyname(parsed_db.hostname)
+            db_config = dj_database_url.parse(database_url, conn_max_age=600, ssl_require=True)
+    except Exception as e:
+        logging.getLogger('backend.settings').warning(
+            f"DATABASE_URL host could not be resolved ({e}). Falling back to local SQLite."
+        )
+
+if not db_config:
+    db_config = {
+        'ENGINE': 'django.db.backends.sqlite3',
+        'NAME': BASE_DIR / 'db.sqlite3',
+    }
+
 DATABASES = {
-    'default': dj_database_url.config(
-        default='sqlite:///' + str(BASE_DIR / 'db.sqlite3'),
-        conn_max_age=600,
-        ssl_require=is_postgres
-    )
+    'default': db_config
 }
 
 
