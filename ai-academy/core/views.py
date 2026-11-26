@@ -437,7 +437,6 @@ CONTENT:
 # ---------------------
 @transaction.atomic
 def save_course_pipeline(course_title, user, generated_modules, intermediate_quizzes, ultimate_quiz):
-    close_old_connections()
     logger.info("DB: Saving course... %s", course_title)
     course = Course.objects.create(title=course_title, created_by=user)
     num_content_modules = len(generated_modules)
@@ -565,7 +564,6 @@ class CourseGenerateAPIView(APIView):
 
 @api_view(["POST"])
 @permission_classes([permissions.IsAuthenticated, IsAdminUser])
-@transaction.atomic
 def generate_single_module(request, course_pk):
     try:
         course = Course.objects.get(pk=course_pk)
@@ -576,7 +574,6 @@ def generate_single_module(request, course_pk):
     if not prompt: return Response({"error": "Prompt required"}, status=400)
     try:
         close_old_connections()
-        last_order = course.modules.count()
         if module_type == "CONTENT":
             num_lessons = min(int(request.data.get("num_lessons", 3)), 5)
             lesson_titles = generate_lesson_plan_for_module(prompt, course.title, num_lessons)
@@ -589,17 +586,21 @@ def generate_single_module(request, course_pk):
                 ldata["title"] = ltitle
                 generated_lessons.append(ldata)
             close_old_connections()
-            mod = Module.objects.create(course=course, title=prompt, order=last_order+1, module_type="CONTENT")
-            for i, ld in enumerate(generated_lessons):
-                Lesson.objects.create(module=mod, title=ld["title"], content=ld["text_content"], order=i+1, video_id=ld["video_id"])
+            with transaction.atomic():
+                last_order = course.modules.count()
+                mod = Module.objects.create(course=course, title=prompt, order=last_order+1, module_type="CONTENT")
+                for i, ld in enumerate(generated_lessons):
+                    Lesson.objects.create(module=mod, title=ld["title"], content=ld["text_content"], order=i+1, video_id=ld["video_id"])
         elif module_type == "ASSESSMENT":
             close_old_connections()
             qjson = generate_quiz_from_content(f"Topic: {prompt}", 5, prompt)
             close_old_connections()
-            mod = Module.objects.create(course=course, title=qjson.get("quiz_title", prompt), order=last_order+1, module_type="ASSESSMENT")
-            quiz = Quiz.objects.create(module=mod, title=qjson.get("quiz_title"))
-            for k, q in enumerate(qjson.get("questions", [])):
-                Question.objects.create(quiz=quiz, question_text=q["question_text"], options=q["options"], correct_answer=q["correct_answer"], order=k+1)
+            with transaction.atomic():
+                last_order = course.modules.count()
+                mod = Module.objects.create(course=course, title=qjson.get("quiz_title", prompt), order=last_order+1, module_type="ASSESSMENT")
+                quiz = Quiz.objects.create(module=mod, title=qjson.get("quiz_title"))
+                for k, q in enumerate(qjson.get("questions", [])):
+                    Question.objects.create(quiz=quiz, question_text=q["question_text"], options=q["options"], correct_answer=q["correct_answer"], order=k+1)
         close_old_connections()
         return Response(CourseDetailSerializer(course).data, status=201)
     except Exception as e:
@@ -854,7 +855,7 @@ class QuizSubmissionAPIView(APIView):
         if passed:
             UserProgress.objects.update_or_create(
                 user=request.user, module=module,
-                defaults={'is_completed': True, 'completed_at': timezone.now()}
+                defaults={'course': module.course, 'is_completed': True, 'completed_at': timezone.now()}
             )
 
         return Response({
