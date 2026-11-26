@@ -503,7 +503,7 @@ class RegisterView(generics.CreateAPIView):
     serializer_class = UserSerializer
 
 class CourseGenerateAPIView(APIView):
-    permission_classes = [permissions.IsAuthenticated, IsAdminUser]
+    permission_classes = [permissions.IsAuthenticated]
     def post(self, request, *args, **kwargs):
         prompt = request.data.get("prompt")
         num_content_modules = min(int(request.data.get("num_content_modules", 3)), 6)
