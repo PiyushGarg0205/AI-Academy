@@ -8,5 +8,5 @@ pip install -r requirements.txt
 # Convert static files
 python manage.py collectstatic --no-input
 
-# Run migrations (Update the production database)
-python manage.py migrate
+# Run migrations (attempt during build, fallback to Procfile startup)
+python manage.py migrate || echo "Database migration will run on container startup."
