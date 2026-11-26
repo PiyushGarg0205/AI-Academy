@@ -25,10 +25,11 @@ SECRET_KEY = os.environ.get('SECRET_KEY', 'django-insecure-uj1abhg&z(^0hhk@zi0g0
 # If the 'RENDER' environment variable exists, we are in production (Debug=False)
 if os.environ.get('RENDER'):
     DEBUG = False
-    ALLOWED_HOSTS = os.environ.get('ALLOWED_HOSTS', '').split(',')
+    parsed_hosts = [h.strip() for h in os.environ.get('ALLOWED_HOSTS', '').split(',') if h.strip()]
+    ALLOWED_HOSTS = parsed_hosts if parsed_hosts else ['*']
 else:
     DEBUG = True
-    ALLOWED_HOSTS = []
+    ALLOWED_HOSTS = [h.strip() for h in os.environ.get('ALLOWED_HOSTS', '').split(',') if h.strip()]
 
 
 # ==============================================================================
@@ -171,12 +172,14 @@ SIMPLE_JWT = {
 CORS_ALLOWED_ORIGINS = [
     "http://localhost:5173",  # Local React
     "http://127.0.0.1:5173",  # Local React alternative
-    "null"
 ]
 
 # Add the production Vercel URL dynamically if set in environment variables
 if os.environ.get('CORS_ALLOWED_ORIGINS'):
-    CORS_ALLOWED_ORIGINS.append(os.environ.get('CORS_ALLOWED_ORIGINS'))
+    for origin in os.environ.get('CORS_ALLOWED_ORIGINS', '').split(','):
+        cleaned_origin = origin.strip()
+        if cleaned_origin and cleaned_origin not in CORS_ALLOWED_ORIGINS:
+            CORS_ALLOWED_ORIGINS.append(cleaned_origin)
 
 CORS_ALLOW_HEADERS = [
     'content-type',

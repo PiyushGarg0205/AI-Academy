@@ -20,7 +20,7 @@ import googleapiclient.discovery
 from googleapiclient.errors import HttpError
 from google.api_core.exceptions import ResourceExhausted # <--- IMPORTANT IMPORT
 
-from django.db import transaction
+from django.db import transaction, close_old_connections
 from django.db.models import Q
 from django.contrib.auth.models import User
 from django.utils import timezone
@@ -52,7 +52,7 @@ from .serializers import (
 # =========================
 GEMINI_LOCK = threading.Lock()
 LAST_GEMINI_CALL = 0.0
-MIN_GEMINI_DELAY = 3.0  # seconds (safe for free tier)
+MIN_GEMINI_DELAY = 2.0  # seconds (safe for free tier)
 
 
 # Load environment variables
@@ -60,7 +60,7 @@ load_dotenv()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 YOUTUBE_API_KEY = os.getenv("YOUTUBE_API_KEY")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
-MAX_YOUTUBE_RESULTS = int(os.getenv("MAX_YOUTUBE_RESULTS", "15"))
+MAX_YOUTUBE_RESULTS = int(os.getenv("MAX_YOUTUBE_RESULTS", "5"))
 
 # Configure logging
 logger = logging.getLogger(__name__)
@@ -80,7 +80,7 @@ else:
 # Utility / Robust helpers (SAME AS BEFORE)
 # ---------------------
 
-def _retry_with_backoff(fn, max_attempts=3, base_delay=1, allowed_exceptions=(Exception,)):
+def _retry_with_backoff(fn, max_attempts=3, base_delay=2, allowed_exceptions=(Exception,)):
     attempt = 0
     while True:
         try:
@@ -147,19 +147,39 @@ def parse_iso8601_duration(duration_str):
 # Gemini helpers (SAME AS BEFORE)
 # ---------------------
 
-def run_gemini_generation(model_name, prompt_text, max_attempts=2):
+def run_gemini_generation(model_name, prompt_text, max_attempts=3, base_delay=2):
     if not GEMINI_API_KEY:
-        raise RuntimeError("GEMINI_API_KEY missing")
+        logger.warning("GEMINI_API_KEY missing, using fallback.")
+        return ""
 
     def _call():
-        model = genai.GenerativeModel(model_name)
-        response = model.generate_content(prompt_text)
+        global LAST_GEMINI_CALL
+        with GEMINI_LOCK:
+            now = time.time()
+            wait = MIN_GEMINI_DELAY - (now - LAST_GEMINI_CALL)
+            if wait > 0:
+                time.sleep(wait)
+            model = genai.GenerativeModel(model_name)
+            response = model.generate_content(prompt_text)
+            LAST_GEMINI_CALL = time.time()
         raw_text = getattr(response, "text", None)
         if raw_text is None:
             raw_text = str(response)
         return raw_text
 
-    return _retry_with_backoff(_call, max_attempts=max_attempts, base_delay=1)
+    try:
+        return _retry_with_backoff(
+            _call, 
+            max_attempts=max_attempts, 
+            base_delay=base_delay, 
+            allowed_exceptions=(ResourceExhausted, Exception)
+        )
+    except ResourceExhausted as e:
+        logger.error("Gemini 429 ResourceExhausted after %d attempts: %s. Using fallback.", max_attempts, e)
+        return ""
+    except Exception as e:
+        logger.error("Gemini generation failed: %s. Using fallback.", e)
+        return ""
 
 
 # ---------------------
@@ -172,7 +192,7 @@ def _build_youtube_client():
     return googleapiclient.discovery.build("youtube", "v3", developerKey=YOUTUBE_API_KEY)
 
 
-def search_youtube(query, max_results=MAX_YOUTUBE_RESULTS):
+def search_youtube(query, max_results=5):
     if not YOUTUBE_API_KEY:
         logger.error("YouTube API Key is not set.")
         return []
@@ -181,10 +201,10 @@ def search_youtube(query, max_results=MAX_YOUTUBE_RESULTS):
         youtube = _build_youtube_client()
         search_request = youtube.search().list(
             part="id", q=f"{query} tutorial course", type="video",
-            videoEmbeddable="true", safeSearch="moderate", maxResults=50, 
+            videoEmbeddable="true", safeSearch="moderate", maxResults=min(max_results * 2, 10), 
         )
         search_response = search_request.execute()
-        video_ids = [item["id"]["videoId"] for item in search_response.get("items", [])]
+        video_ids = [item["id"]["videoId"] for item in search_response.get("items", []) if "id" in item and "videoId" in item["id"]]
         if not video_ids: return []
 
         ids_string = ",".join(video_ids)
@@ -193,10 +213,11 @@ def search_youtube(query, max_results=MAX_YOUTUBE_RESULTS):
         valid_videos = []
         
         for item in details_response.get("items", []):
-            if not item["status"].get("embeddable", True): continue
-            if item["status"].get("privacyStatus") != "public": continue
+            status_info = item.get("status", {})
+            if not status_info.get("embeddable", True): continue
+            if status_info.get("privacyStatus") != "public": continue
 
-            duration_str = item["contentDetails"]["duration"]
+            duration_str = item.get("contentDetails", {}).get("duration", "")
             duration_seconds = parse_iso8601_duration(duration_str)
             if duration_seconds < MIN_DURATION_SECONDS: continue 
                 
@@ -206,14 +227,14 @@ def search_youtube(query, max_results=MAX_YOUTUBE_RESULTS):
                 hrs, mins = divmod(mins, 60)
                 formatted_duration = f"{hrs}h {mins}m {secs}s"
 
-            snippet = item["snippet"]
+            snippet = item.get("snippet", {})
             if snippet.get("liveBroadcastContent") != "none": continue
 
             valid_videos.append({
                 "video_id": item["id"],
-                "title": snippet["title"],
-                "description": snippet["description"],
-                "channelTitle": snippet["channelTitle"],
+                "title": snippet.get("title", ""),
+                "description": snippet.get("description", ""),
+                "channelTitle": snippet.get("channelTitle", ""),
                 "duration": formatted_duration, 
                 "duration_seconds": duration_seconds
             })
@@ -296,9 +317,16 @@ Return ONLY valid JSON:
 
 
 def _choose_valid_video(ai_video_id, video_candidates):
-    if ai_video_id and validate_video_id(ai_video_id): return ai_video_id
-    for vid in video_candidates or []:
-        if validate_video_id(vid.get("video_id")): return vid.get("video_id")
+    if ai_video_id and video_candidates:
+        candidate_ids = {v.get("video_id") for v in video_candidates if v.get("video_id")}
+        if ai_video_id in candidate_ids:
+            return ai_video_id
+    if video_candidates:
+        first_candidate = video_candidates[0].get("video_id")
+        if first_candidate:
+            return first_candidate
+    if ai_video_id and validate_video_id(ai_video_id):
+        return ai_video_id
     return None
 
 
@@ -307,9 +335,10 @@ def _generate_fallback_content(lesson_title, course_prompt, video_candidates):
     video_id = None
     if video_candidates:
         for vid in video_candidates:
-             if validate_video_id(vid.get("video_id")):
-                 video_id = vid.get("video_id")
-                 break
+            vid_id = vid.get("video_id")
+            if vid_id:
+                video_id = vid_id
+                break
 
     fallback_prompt = f"""
 You are an expert educator. Write a comprehensive lesson on: "{lesson_title}"
@@ -366,9 +395,7 @@ Return ONLY valid JSON:
         video_id = parsed.get("video_id")
         valid_vid = _choose_valid_video(video_id, video_candidates)
         if not valid_vid and video_candidates:
-            fallback = video_candidates[0].get("video_id")
-            if fallback and validate_video_id(fallback):
-                valid_vid = fallback
+            valid_vid = video_candidates[0].get("video_id")
         return {"text_content": text_content, "video_id": valid_vid}
     except Exception as e:
         logger.error(f"Primary JSON generation failed for '{lesson_title}': {e}")
@@ -410,6 +437,7 @@ CONTENT:
 # ---------------------
 @transaction.atomic
 def save_course_pipeline(course_title, user, generated_modules, intermediate_quizzes, ultimate_quiz):
+    close_old_connections()
     logger.info("DB: Saving course... %s", course_title)
     course = Course.objects.create(title=course_title, created_by=user)
     num_content_modules = len(generated_modules)
@@ -476,11 +504,8 @@ class RegisterView(generics.CreateAPIView):
     serializer_class = UserSerializer
 
 class CourseGenerateAPIView(APIView):
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.IsAuthenticated, IsAdminUser]
     def post(self, request, *args, **kwargs):
-        # ... (Same implementation as previous, using helpers above) ...
-        # For brevity, assuming this is unchanged from previous working version
-        # Copy-paste your existing logic here if needed, or rely on helpers
         prompt = request.data.get("prompt")
         num_content_modules = min(int(request.data.get("num_content_modules", 3)), 6)
         num_lessons_per_module = min(int(request.data.get("num_lessons_per_module", 3)), 5)
@@ -488,23 +513,24 @@ class CourseGenerateAPIView(APIView):
 
         if not prompt: return Response({"error": "Prompt required"}, status=400)
         try:
+            close_old_connections()
             outline_data = generate_course_outline(prompt, num_content_modules)
             course_title = outline_data.get("course_title", prompt)
             module_outline = outline_data.get("modules", [])
             generated_modules = []
             all_lesson_content = ""
             for module_info in module_outline:
+                close_old_connections()
                 module_title = module_info.get("title")
                 lesson_titles = generate_lesson_plan_for_module(module_title, prompt, num_lessons_per_module)
                 generated_lessons = []
                 module_content_blob = ""
                 for lesson_info in lesson_titles:
+                    close_old_connections()
                     lesson_title = lesson_info.get("title")
                     search_query = f"{lesson_title} {course_title}"
                     video_candidates = search_youtube(search_query, max_results=MAX_YOUTUBE_RESULTS)
                     lesson_data = generate_deep_lesson_content(lesson_title, module_title, prompt, video_candidates)
-                    if lesson_data.get("video_id") and not validate_video_id(lesson_data.get("video_id")):
-                         lesson_data["video_id"] = _choose_valid_video(lesson_data.get("video_id"), video_candidates)
                     lesson_data["title"] = lesson_title
                     generated_lessons.append(lesson_data)
                     module_content_blob += f"Topic: {lesson_title}\n{lesson_data.get('text_content', '')}\n"
@@ -515,6 +541,7 @@ class CourseGenerateAPIView(APIView):
                 num_test_modules = min(num_test_modules, num_content_modules)
                 modules_per_test = max(1, num_content_modules // num_test_modules)
                 for i in range(num_test_modules):
+                    close_old_connections()
                     start_index = i * modules_per_test
                     end_index = (i + 1) * modules_per_test if (i < num_test_modules - 1) else num_content_modules
                     chunk_modules = generated_modules[start_index:end_index]
@@ -522,8 +549,11 @@ class CourseGenerateAPIView(APIView):
                     if chunk_content:
                         quiz_json = generate_quiz_from_content(chunk_content, 5, f"Test: Mod {start_index+1}-{end_index}")
                         intermediate_quizzes.append(quiz_json)
+            close_old_connections()
             ultimate_quiz = generate_quiz_from_content(all_lesson_content, 10, "Final Exam")
+            close_old_connections()
             new_course = save_course_pipeline(course_title, request.user, generated_modules, intermediate_quizzes, ultimate_quiz)
+            close_old_connections()
             serializer = CourseDetailSerializer(
                          new_course,
                          context={"request": request}
@@ -537,7 +567,6 @@ class CourseGenerateAPIView(APIView):
 @permission_classes([permissions.IsAuthenticated, IsAdminUser])
 @transaction.atomic
 def generate_single_module(request, course_pk):
-    # (Same implementation as previous)
     try:
         course = Course.objects.get(pk=course_pk)
     except Course.DoesNotExist:
@@ -546,28 +575,32 @@ def generate_single_module(request, course_pk):
     module_type = request.data.get("module_type", "CONTENT")
     if not prompt: return Response({"error": "Prompt required"}, status=400)
     try:
+        close_old_connections()
         last_order = course.modules.count()
         if module_type == "CONTENT":
             num_lessons = min(int(request.data.get("num_lessons", 3)), 5)
             lesson_titles = generate_lesson_plan_for_module(prompt, course.title, num_lessons)
             generated_lessons = []
             for info in lesson_titles:
+                close_old_connections()
                 ltitle = info.get("title")
                 vids = search_youtube(f"{ltitle} {course.title}", max_results=MAX_YOUTUBE_RESULTS)
                 ldata = generate_deep_lesson_content(ltitle, prompt, course.title, vids)
-                if ldata.get("video_id") and not validate_video_id(ldata.get("video_id")):
-                    ldata["video_id"] = _choose_valid_video(ldata.get("video_id"), vids)
                 ldata["title"] = ltitle
                 generated_lessons.append(ldata)
+            close_old_connections()
             mod = Module.objects.create(course=course, title=prompt, order=last_order+1, module_type="CONTENT")
             for i, ld in enumerate(generated_lessons):
                 Lesson.objects.create(module=mod, title=ld["title"], content=ld["text_content"], order=i+1, video_id=ld["video_id"])
         elif module_type == "ASSESSMENT":
+            close_old_connections()
             qjson = generate_quiz_from_content(f"Topic: {prompt}", 5, prompt)
+            close_old_connections()
             mod = Module.objects.create(course=course, title=qjson.get("quiz_title", prompt), order=last_order+1, module_type="ASSESSMENT")
             quiz = Quiz.objects.create(module=mod, title=qjson.get("quiz_title"))
             for k, q in enumerate(qjson.get("questions", [])):
                 Question.objects.create(quiz=quiz, question_text=q["question_text"], options=q["options"], correct_answer=q["correct_answer"], order=k+1)
+        close_old_connections()
         return Response(CourseDetailSerializer(course).data, status=201)
     except Exception as e:
         traceback.print_exc()

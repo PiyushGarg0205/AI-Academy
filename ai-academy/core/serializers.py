@@ -70,17 +70,42 @@ class LessonSerializer(serializers.ModelSerializer):
         model = Lesson
         fields = ['id', 'title', 'content', 'video_id', 'order']
 
+class QuestionStudentSerializer(serializers.ModelSerializer):
+    """
+    Student-facing question serializer that excludes correct_answer.
+    """
+    class Meta:
+        model = Question
+        fields = ['id', 'question_text', 'options', 'order']
+
 class QuestionSerializer(serializers.ModelSerializer):
+    """
+    Admin/Internal question serializer that includes correct_answer.
+    """
     class Meta:
         model = Question
         fields = ['id', 'question_text', 'options', 'correct_answer', 'order']
 
 class QuizSerializer(serializers.ModelSerializer):
-    questions = QuestionSerializer(many=True, read_only=True) 
+    questions = serializers.SerializerMethodField()
 
     class Meta:
         model = Quiz
         fields = ['id', 'title', 'questions']
+
+    def get_questions(self, obj):
+        request = self.context.get('request')
+        is_admin = (
+            request and 
+            request.user and 
+            request.user.is_authenticated and 
+            hasattr(request.user, 'profile') and 
+            request.user.profile.role == 'ADMIN'
+        )
+        questions = obj.questions.all().order_by('order')
+        if is_admin:
+            return QuestionSerializer(questions, many=True, context=self.context).data
+        return QuestionStudentSerializer(questions, many=True, context=self.context).data
 
 class ModuleSerializer(serializers.ModelSerializer):
     lessons = LessonSerializer(many=True, read_only=True) 
